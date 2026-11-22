@@ -36,7 +36,11 @@
 
 ### Рабочий пример: проверка модели без сервиса
 
-Скопируйте папку ДЗ целиком и перейдите в `starter/`; рядом с ним должен лежать каталог `assets/`. Все команды ниже выполняйте из `starter/`.
+Скопируйте папку ДЗ целиком и перейдите в `starter/`; рядом с ним должен лежать каталог `assets/`. Все команды ниже выполняйте из `starter/` с запущенным docker'ом.
+
+```bash
+cd homework/02-model-service/starter
+```
 
 - Скачайте веса (около 518 МБ) и запустите тесты готовой части. Скрипт `run_tools.sh` запускает команды в Docker:
 
@@ -142,8 +146,10 @@
 - **Запуск без весов.** Подключите пустой каталог вместо модели. Сервис должен завершиться с ошибкой `Model files missing`:
 
   ```bash
-  empty_dir=$(mktemp -d)
+  mkdir -p state
+  empty_dir=$(mktemp -d "$PWD/state/empty-model.XXXXXX")
   docker run --rm --mount type=bind,source="$empty_dir",target=/models,readonly hw2:model http
+  rmdir "$empty_dir"
   ```
 
 ## Сдача и оценивание
@@ -156,6 +162,56 @@
 **Сдал / не сдал.** Работа сдана, если по вашему README из чистого клона можно запустить оба сервиса, пройти все тесты (включая два ваших) и повторить проверки из шага 3.
 
 На защите объясните, как передаётся изображение, чем отсутствие лимита отличается от нуля и почему для весов и журнала выбраны разные способы хранения.
+
+### Отчет
+
+#### Тесты
+
+```console
+$ bash run_tools.sh pytest -q tests/test_given.py
+9 passed in 7.09s
+$ bash run_tools.sh pytest -q
+28 passed, 1 warning in 8.92s
+```
+
+P.S. TestClient предупреждает об устаревшей поддержке httpx.
+
+- `test_png_at_pixel_limit_is_accepted` ловит ошибку на границе: PNG размером 1024x1024 должен приниматься.
+- `test_png_with_bad_checksum_is_rejected` проверяет, что поврежденная контрольная сумма PNG считается ошибкой входных данных.
+
+#### Сравнение Python, HTTP и gRPC
+
+```text
+cats-default: In this image we can see two cats on the couch.
+bee-24: In this image there are flowers and plants.
+candy-24: In this image we can see a hand with some objects on it.
+cats-one-token: In
+```
+
+Подписи совпали во всех четырех случаях. Клиент проверил шесть общих ошибок входа и неверный base64 в HTTP.
+
+#### Веса и журнал
+
+Попытка записи в `/models` и запуск с пустым каталогом модели.
+
+```text
+OSError: [Errno 30] Read-only file system: '/models/write-probe'
+FileNotFoundError: Model files missing in /models
+```
+
+Запись gRPC прочитана из HTTP-контейнера до удаления обоих контейнеров и из нового HTTP-контейнера с тем же томом `hw2-logs`. Строки совпали побайтово (`cmp`).
+
+```json
+{
+  "time": 1795349936.8086805,
+  "protocol": "grpc",
+  "max_new_tokens": 24,
+  "caption": "In this image we can see two cats on the couch.",
+  "model_version": "smolvlm-256m-7e3e67edbbed-caption-v1",
+  "request_id": "1c02568f4ed54202a33aa273540e0b0f",
+  "image_sha256": "03e3947df1ec190bbcc1f3cf47e56a5b60f9415be1ba072d1837d49380538b5c"
+}
+```
 
 ## Источники
 
