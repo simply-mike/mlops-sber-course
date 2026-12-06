@@ -24,7 +24,7 @@ from huggingface_hub import hf_hub_download
 from PIL import Image
 
 from search import (
-    ARTIFACTS, BATCH_SIZE, MODEL, MODEL_REVISION, difference_hash, embed, read_image, screenshot,
+    ARTIFACTS, MODEL, MODEL_REVISION, difference_hash, embed, read_image, screenshot, vectors_for,
     adjust_exposure, camera_artifacts, rectify, screen_optics, screen_projection,
 )
 
@@ -60,12 +60,6 @@ def features(image):
     return np.float32([point.pt for point in points]), descriptors
 
 
-def vectors_for(session, queries):
-    return np.concatenate([
-        embed(session, queries[start:start + BATCH_SIZE]) for start in range(0, len(queries), BATCH_SIZE)
-    ])
-
-
 def hash_rank(hashes, query, count):
     distances = np.count_nonzero(hashes != difference_hash(query), axis=1)
     return np.argsort(distances, kind="stable")[:count]
@@ -94,6 +88,15 @@ def geometry_score(query, candidate):
     if count < 8 or cv2.contourArea(cv2.convexHull(query_in[matched])) < 200:
         return 0
     return count
+
+
+def candidate_scores(query, candidates, images, pool):
+    query_features = features(query)
+
+    def score(item):
+        return geometry_score(query_features, features(read_image(images[item])))
+
+    return dict(zip(candidates, pool.map(score, candidates), strict=True))
 
 
 def camera_cases(original, item, root):
@@ -171,14 +174,8 @@ def final_checks(root, catalog, images, index, session, hashes, expected_ids, po
             candidates = dense[0].tolist()
             baseline_times.append(time.perf_counter() - started)
             started = time.perf_counter()
-            query_features = features(query)
-
-            def score(candidate):
-                return geometry_score(query_features, features(read_image(images[candidate])))
-
-            scores = list(pool.map(score, candidates))
-            ranked = sorted(zip(scores, candidates, strict=True), key=lambda row: row[0], reverse=True)
-            reranked = [candidate for _, candidate in ranked[:5]]
+            scores = candidate_scores(query, candidates, images, pool)
+            reranked = sorted(candidates, key=scores.__getitem__, reverse=True)[:5]
             extra_times.append(time.perf_counter() - started)
             paper = catalog[item]["arxiv_id"]
             baseline_figure += item in candidates[:5]
@@ -236,12 +233,7 @@ def compare(root, final=False):
             lexical = hash_rank(hashes, query, CANDIDATES)
             union = list(dict.fromkeys([*lexical.tolist(), *dense.tolist()]))
             union_coverage += expected in union
-            query_features = features(query)
-
-            def score(item):
-                return geometry_score(query_features, features(read_image(images[item])))
-
-            scores = dict(zip(union, pool.map(score, union), strict=True))
+            scores = candidate_scores(query, union, images, pool)
             reranked_hash = sorted(lexical.tolist(), key=scores.__getitem__, reverse=True)
             reranked_union = sorted(union, key=scores.__getitem__, reverse=True)
             print(f"{path.name}: expected={expected} dHash={lexical[:5].tolist()} hybrid={reranked_union[:5]}",

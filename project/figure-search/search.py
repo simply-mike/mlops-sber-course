@@ -71,6 +71,13 @@ def embed(session, images):
     return vectors
 
 
+def vectors_for(session, images):
+    return np.concatenate([
+        embed(session, images[start:start + BATCH_SIZE])
+        for start in range(0, len(images), BATCH_SIZE)
+    ])
+
+
 def source_paths(local, remotely, resume_from):
     inputs = {path.name: path for path in local}
     if remotely:
@@ -106,9 +113,12 @@ def source_paths(local, remotely, resume_from):
             shard = next(names, None)
             if shard:
                 queue(shard)
-            yield path if job is None else job.result()
-            if job is not None:
-                job.result().unlink()
+            if job is None:
+                yield path
+            else:
+                downloaded = job.result()
+                yield downloaded
+                downloaded.unlink()
 
 
 def source_figures(sources):
@@ -347,7 +357,7 @@ def screenshot(image, condition, item, fraction=0.65):
     return buffer.getvalue(), corners
 
 
-def evaluate(session, catalog, search, server, artifacts, holdout, crops=False):
+def evaluate(session, catalog, search, server, artifacts, cohort):
     if server:
         try:
             search(np.ones(DIMENSIONS - 1, dtype=np.float32))
@@ -363,9 +373,13 @@ def evaluate(session, catalog, search, server, artifacts, holdout, crops=False):
     unique_articles = {}
     for item in order:
         unique_articles.setdefault(catalog[item]["arxiv_id"], item)
-    start = 80 if crops else (40 if holdout else 0)
+    start, directory, conditions = {
+        "pilot": (0, "queries", ("jpeg", "crop", "screen", "exposure")),
+        "phone": (40, "holdout", ("phone",)),
+        "crops": (80, "submission", ("crop",)),
+    }[cohort]
     ids = list(unique_articles.values())[start:start + 40]
-    if crops and len(ids) != 40:
+    if cohort == "crops" and len(ids) != 40:
         raise ValueError("Crop evaluation requires at least 120 different papers in the catalog prefix")
     if len(ids) < 10:
         raise ValueError("Evaluation requires figures from at least 10 different papers")
@@ -376,17 +390,16 @@ def evaluate(session, catalog, search, server, artifacts, holdout, crops=False):
         assert returned[0] == item, (item, returned)
     print("Self-retrieval: 10/10")
 
-    hashes = None
-    if not crops:
-        hashes = np.stack([difference_hash(read_image(artifacts / row["image"])) for row in catalog])
-    examples = artifacts / ("submission" if crops else ("holdout" if holdout else "queries"))
+    examples = artifacts / directory
     examples.mkdir(exist_ok=True)
-    if crops:
+    hashes = None
+    if cohort == "crops":
         expected = {f"crop-{item}.jpg": {"image_id": item, "arxiv_id": catalog[item]["arxiv_id"]} for item in ids}
         (examples / "expected-ids.json").write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+    else:
+        hashes = np.stack([difference_hash(read_image(artifacts / row["image"])) for row in catalog])
     cases = {}
     screen_corners = {}
-    conditions = ("crop",) if crops else (("phone",) if holdout else ("jpeg", "crop", "screen", "exposure"))
     for name in conditions:
         for item, image in zip(ids, originals, strict=True):
             screenshot_bytes, corners = screenshot(image, name, item)
@@ -411,9 +424,7 @@ def evaluate(session, catalog, search, server, artifacts, holdout, crops=False):
 
     for name, entries in cases.items():
         paths, queries = zip(*entries, strict=True)
-        vectors = np.concatenate([
-            embed(session, queries[i:i + BATCH_SIZE]) for i in range(0, len(queries), BATCH_SIZE)
-        ])
+        vectors = vectors_for(session, queries)
         exact_hits = paper_hits = hash_hits = 0
         for item, path, query, vector in zip(ids, paths, queries, vectors, strict=True):
             returned = search(vector)
@@ -445,8 +456,11 @@ def main():
                        help="four pixel-coordinate pairs, clockwise from the top left")
     evaluation = commands.add_parser("eval")
     cases = evaluation.add_mutually_exclusive_group()
-    cases.add_argument("--holdout", action="store_true", help="evaluate on a separate synthetic phone-photo cohort")
-    cases.add_argument("--crops", action="store_true", help="evaluate the submission cohort of 40 figure crops")
+    cases.add_argument("--holdout", dest="cohort", action="store_const", const="phone",
+                       help="test 40 simulated phone photos")
+    cases.add_argument("--crops", dest="cohort", action="store_const", const="crops",
+                       help="test the 40 crops used for submission")
+    evaluation.set_defaults(cohort="pilot")
     for command in [query, evaluation]:
         command.add_argument("--triton", help="Triton HTTP URL")
     args = parser.parse_args()
@@ -485,7 +499,7 @@ def main():
         return index.search(vector[None, :], TOP_K)[1][0].tolist()
 
     if args.command == "eval":
-        evaluate(session, catalog, search, args.triton, artifacts, args.holdout, crops=args.crops)
+        evaluate(session, catalog, search, args.triton, artifacts, args.cohort)
         return
 
     image = read_image(args.image)
